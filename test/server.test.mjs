@@ -161,3 +161,14 @@ test("recommend_reject marks pending items and reports ids that were not pending
     await stack.close();
   }
 });
+
+test("HTTP mode refuses a non-loopback address without authentication", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const run = spawnSync(process.execPath, ["dist/index.js"], {
+    env: { PATH: process.env.PATH, MEDIA_MCP_ENV_FILE: "/nonexistent", MCP_TRANSPORT: "http", MEDIA_MCP_HOST: "0.0.0.0", MEDIA_MCP_PORT: "0" },
+    encoding: "utf8",
+    timeout: 10_000,
+  });
+  assert.equal(run.status, 1);
+  assert.match(run.stderr, /Refusing to serve HTTP on 0\.0\.0\.0 without authentication/);
+});

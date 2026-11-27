@@ -24,6 +24,10 @@ export interface Config {
   dataDir: string;
   transport: string;
   http: { host: string; port: number; path: string };
+  /** Cloudflare Access verification for HTTP mode; off unless both values are set. */
+  access?: { teamDomain: string; audience: string };
+  /** HTTP mode without Access verification on a non-loopback address must be allowed explicitly. */
+  allowUnauthenticated: boolean;
   secrets: string[];
 }
 
@@ -74,12 +78,19 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
     dataDir: expandHome(get("MEDIA_MCP_DATA_DIR") || "~/.local/share/media-mcp"),
     transport: (get("MCP_TRANSPORT") || "stdio").toLowerCase(),
     http: {
-      host: get("HOST") || "127.0.0.1",
-      port: Number(get("PORT") || "3000"),
-      path: get("MCP_PATH") || "/mcp",
+      host: get("MEDIA_MCP_HOST") || get("HOST") || "127.0.0.1",
+      port: Number(get("MEDIA_MCP_PORT") || get("PORT") || "3000"),
+      path: get("MEDIA_MCP_PATH") || get("MCP_PATH") || "/mcp",
     },
+    access: get("CF_ACCESS_TEAM_DOMAIN") && get("CF_ACCESS_AUD")
+      ? { teamDomain: get("CF_ACCESS_TEAM_DOMAIN"), audience: get("CF_ACCESS_AUD") }
+      : undefined,
+    allowUnauthenticated: /^(true|1)$/i.test(get("MEDIA_MCP_ALLOW_UNAUTHENTICATED")),
     secrets: [],
   };
+  if (Boolean(get("CF_ACCESS_TEAM_DOMAIN")) !== Boolean(get("CF_ACCESS_AUD"))) {
+    throw new Error("Set both CF_ACCESS_TEAM_DOMAIN and CF_ACCESS_AUD, or neither");
+  }
   config.secrets = [config.radarr, config.sonarr, config.sabnzbd, config.plex, config.seerr]
     .filter((s): s is ServiceCreds => Boolean(s))
     .map((s) => s.key);

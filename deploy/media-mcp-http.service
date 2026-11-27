@@ -1,0 +1,13 @@
+[Unit]
+Description=media-mcp over HTTP (for remote MCP clients behind Cloudflare Access)
+After=network-online.target
+
+[Service]
+WorkingDirectory=@REPO@
+Environment=MCP_TRANSPORT=http
+ExecStart=@NODE@ @REPO@/dist/index.js
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

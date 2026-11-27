@@ -17,6 +17,7 @@ import { CallToolRequestSchema, ErrorCode, ListToolsRequestSchema, McpError } fr
 import { createServer } from "node:http";
 import { readFileSync } from "node:fs";
 import { loadConfig, type Config } from "./config.js";
+import { AccessError, AccessVerifier } from "./access.js";
 import { createContext } from "./context.js";
 import { createRedactor, ToolArgumentError, validateToolArgs } from "./security.js";
 import { radarrTools, sonarrTools } from "./tools/arr.js";
@@ -119,8 +120,20 @@ function buildServer(): Server {
   return server;
 }
 
+const LOOPBACK = new Set(["127.0.0.1", "localhost", "::1"]);
+
 async function startHttpServer() {
   const { host, port, path } = config.http;
+  if (!config.access && !LOOPBACK.has(host) && !config.allowUnauthenticated) {
+    throw new Error(
+      `Refusing to serve HTTP on ${host} without authentication. Put it behind Cloudflare Access ` +
+      `(CF_ACCESS_TEAM_DOMAIN and CF_ACCESS_AUD), bind to 127.0.0.1, or set MEDIA_MCP_ALLOW_UNAUTHENTICATED=true.`,
+    );
+  }
+  const verifier = config.access ? new AccessVerifier(config.access) : undefined;
+  if (!verifier) {
+    console.error("[media-mcp] HTTP mode has no authentication. Do not expose this port to the internet.");
+  }
   const httpServer = createServer(async (req, res) => {
     const url = new URL(req.url ?? "/", `http://${req.headers.host || `${host}:${port}`}`);
     if (url.pathname === "/health" && req.method === "GET") {
@@ -132,6 +145,16 @@ async function startHttpServer() {
       res.statusCode = 404;
       res.end("Not found");
       return;
+    }
+    if (verifier) {
+      try {
+        const header = req.headers["cf-access-jwt-assertion"];
+        await verifier.verify(Array.isArray(header) ? header[0] : header);
+      } catch (error) {
+        res.writeHead(error instanceof AccessError ? 403 : 503, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: error instanceof Error ? error.message : "Access check failed" }));
+        return;
+      }
     }
     // Stateless: a fresh server and transport per request (see mcp-arr for why).
     const requestServer = buildServer();
@@ -154,7 +177,7 @@ async function startHttpServer() {
     httpServer.once("error", reject);
     httpServer.listen(port, host, () => resolve());
   });
-  console.error(`[media-mcp] HTTP on http://${host}:${port}${path} (${listed.length} tools)`);
+  console.error(`[media-mcp] HTTP on http://${host}:${port}${path} (${listed.length} tools)${verifier ? ", Cloudflare Access required" : ""}`);
 }
 
 async function recommendCommand(argv: string[]) {

@@ -5,14 +5,14 @@ An MCP server for a home media stack: **Radarr, Sonarr, SABnzbd, Plex and Seerr*
 Ask an AI assistant things like:
 
 - "What new movies came out recently that I'd like?"
-- "Give me this week's recommendations." Then: "Approve m1383731 and t243316, reject the rest."
-- "Where's Project Hail Mary? Is it downloaded and in Plex yet?"
+- "Give me this week's recommendations." Then: "Approve the first two, reject the rest."
+- "Where's that movie I approved yesterday? Is it in Plex yet?"
 - "Scan the Plex library."
 - "Compare my Radarr setup to TRaSH Guides."
 
 ## How recommendations work
 
-1. **Taste** comes from Plex only. Episode play counts show which shows you rewatch: 1,600 plays of a 186-episode show is about 9 times through, and that weighs far more than a show you sampled once. Movie plays count too, and movies you keep in the library count a little.
+1. **Taste** comes from Plex only. Episode play counts show which shows you rewatch: 500 plays of a 100-episode show is about 5 times through, and that weighs far more than a show you sampled once. Movie plays count too, and movies you keep in the library count a little.
 2. **Candidates** come from Seerr, which proxies TMDB recommendations and the trending, popular and upcoming lists. No TMDB key is needed.
 3. **Anything you already have is dropped**: titles in Plex, Radarr or Sonarr, anything Seerr marks as requested or available, and anything suggested before.
 4. **Scoring** combines which of your favorites point to a title, how well its genres match what you watch, TMDB rating, and how new it is. Languages that are rare in your library score down. Half of each batch is reserved for titles from the last two years or coming soon, and no single show can drive more than two picks.
@@ -57,6 +57,7 @@ Put your keys in `~/.config/media-mcp/.env` (see `.env.example`) and `chmod 600`
 | `SEERR_URL`, `SEERR_API_KEY` | Seerr > Settings > General |
 | `MEDIA_MCP_READ_ONLY=true` | Optional. Hides and refuses every tool that changes something. |
 | `MEDIA_MCP_DATA_DIR` | Optional. Where the recommendation queue lives. |
+| `CF_ACCESS_TEAM_DOMAIN`, `CF_ACCESS_AUD` | Optional, HTTP mode only. See [remote access](docs/remote-access.md). |
 
 ### Claude Code
 
@@ -68,7 +69,7 @@ claude mcp add --scope user media -- node /path/to/MCP-for-Radarr-Sonarr-SABnzbd
 
 Any MCP client that runs a local command works the same way: command `node`, argument `/path/to/dist/index.js`.
 
-Remote clients (ChatGPT, claude.ai on the web or phone) need an HTTPS address. `MCP_TRANSPORT=http` serves MCP on `http://127.0.0.1:3000/mcp` (`HOST`, `PORT` and `MCP_PATH` change that). **It has no authentication of its own**: do not expose it to the internet without an authenticating proxy in front.
+Hosted assistants (Claude on the web and phone, ChatGPT) connect from the cloud, so they need a public HTTPS address with a login in front. [docs/remote-access.md](docs/remote-access.md) walks through it with a free Cloudflare Tunnel and Cloudflare Access. In short: `MCP_TRANSPORT=http` serves MCP on `http://127.0.0.1:3000/mcp` (`MEDIA_MCP_HOST`, `MEDIA_MCP_PORT`, `MEDIA_MCP_PATH`), and with `CF_ACCESS_TEAM_DOMAIN` and `CF_ACCESS_AUD` set, every request must carry a valid Cloudflare Access token.
 
 ### Weekly recommendations
 
