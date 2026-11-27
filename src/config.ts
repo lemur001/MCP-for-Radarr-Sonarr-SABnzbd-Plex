@@ -30,6 +30,8 @@ export interface Config {
   allowUnauthenticated: boolean;
   /** The web feed (media-mcp web). Loopback by default; reach it through tailscale serve or similar. */
   web: { host: string; port: number; allowRemote: boolean };
+  /** Server-to-server API for front ends (a Seerr fork). Off unless a key is set. */
+  api?: { host: string; port: number; key: string };
   /** Two-letter country code for streaming services and age ratings. */
   region: string;
   /** Days before a passed title may be suggested again. */
@@ -97,6 +99,9 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       port: Number(get("MEDIA_MCP_WEB_PORT") || "3001"),
       allowRemote: /^(true|1)$/i.test(get("MEDIA_MCP_WEB_ALLOW_REMOTE")),
     },
+    api: get("MEDIA_MCP_API_KEY")
+      ? { host: get("MEDIA_MCP_API_HOST") || "127.0.0.1", port: Number(get("MEDIA_MCP_API_PORT") || "3002"), key: get("MEDIA_MCP_API_KEY") }
+      : undefined,
     region: (get("MEDIA_MCP_REGION") || "US").toUpperCase(),
     passCooldownDays: Math.max(0, Number(get("MEDIA_MCP_PASS_COOLDOWN_DAYS") || "28")),
     secrets: [],
@@ -104,8 +109,10 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
   if (Boolean(get("CF_ACCESS_TEAM_DOMAIN")) !== Boolean(get("CF_ACCESS_AUD"))) {
     throw new Error("Set both CF_ACCESS_TEAM_DOMAIN and CF_ACCESS_AUD, or neither");
   }
+  if (config.api && config.api.key.length < 24) throw new Error("MEDIA_MCP_API_KEY must be at least 24 characters");
   config.secrets = [config.radarr, config.sonarr, config.sabnzbd, config.plex, config.seerr]
     .filter((s): s is ServiceCreds => Boolean(s))
-    .map((s) => s.key);
+    .map((s) => s.key)
+    .concat(config.api ? [config.api.key] : []);
   return config;
 }

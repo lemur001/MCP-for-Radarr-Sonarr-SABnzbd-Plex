@@ -103,14 +103,45 @@ function tmdbOf(item: PlexItem): number | undefined {
   return Number.isSafeInteger(id) && id > 0 ? id : undefined;
 }
 
-export async function buildTasteProfile(deps: EngineDeps, rejected: Recommendation[] = []): Promise<TasteProfile> {
+/** The server owner's account id in Plex's local play history. */
+export const OWNER_ACCOUNT = 1;
+
+/**
+ * Replace the token holder's watch counts with another account's, counted from
+ * the server's play history. Plex only reports exact per-item counts for the
+ * account whose token is used, so other users' taste comes from history.
+ */
+async function withAccountPlays(plex: EngineDeps["plex"], accountId: number, movies: PlexItem[], shows: PlexItem[]) {
+  const history = await plex.getHistory(50_000, accountId);
+  const moviePlays = new Map<string, number>();
+  const showPlays = new Map<string, number>();
+  const showEpisodes = new Map<string, Set<string>>();
+  for (const h of history) {
+    if (h.type === "movie" && h.ratingKey) moviePlays.set(h.ratingKey, (moviePlays.get(h.ratingKey) ?? 0) + 1);
+    if (h.type === "episode" && h.grandparentKey) {
+      const show = h.grandparentKey.split("/").pop()!;
+      showPlays.set(show, (showPlays.get(show) ?? 0) + 1);
+      if (h.ratingKey) {
+        if (!showEpisodes.has(show)) showEpisodes.set(show, new Set());
+        showEpisodes.get(show)!.add(h.ratingKey);
+      }
+    }
+  }
+  return {
+    movies: movies.map((m) => ({ ...m, viewCount: moviePlays.get(m.ratingKey) ?? 0, lastViewedAt: undefined })),
+    shows: shows.map((s) => ({ ...s, viewCount: showPlays.get(s.ratingKey) ?? 0, viewedLeafCount: showEpisodes.get(s.ratingKey)?.size ?? 0, lastViewedAt: undefined })),
+  };
+}
+
+export async function buildTasteProfile(deps: EngineDeps, rejected: Recommendation[] = [], accountId: number = OWNER_ACCOUNT): Promise<TasteProfile> {
   const sections = await deps.plex.getSections();
-  const movieItems: PlexItem[] = [];
-  const showItems: PlexItem[] = [];
+  let movieItems: PlexItem[] = [];
+  let showItems: PlexItem[] = [];
   for (const s of sections) {
     if (s.type === "movie") movieItems.push(...(await deps.plex.getAll(s.key, 1)));
     if (s.type === "show") showItems.push(...(await deps.plex.getAll(s.key, 2)));
   }
+  if (accountId !== OWNER_ACCOUNT) ({ movies: movieItems, shows: showItems } = await withAccountPlays(deps.plex, accountId, movieItems, showItems));
 
   const shows: TasteEntry[] = showItems
     .filter((s) => (s.viewCount ?? 0) > 0)
@@ -305,6 +336,8 @@ function safe<T>(p: Promise<T>, fallback: T): Promise<T> {
 }
 
 export interface GenerateOptions {
+  /** Plex server account whose history to use (default: the server owner). */
+  accountId?: number;
   mediaTypes: MediaType[];
   perType: number;
   /** Share of each batch reserved for titles from the last two years or upcoming (default 0.5). */
@@ -316,7 +349,7 @@ export interface GenerateOptions {
 
 /** Build fresh recommendations. Does not save them; the caller decides. */
 export async function generateRecommendations(deps: EngineDeps, opts: GenerateOptions): Promise<{ profile: TasteProfile; picks: ScoredCandidate[] }> {
-  const profile = await buildTasteProfile(deps, opts.rejected);
+  const profile = await buildTasteProfile(deps, opts.rejected, opts.accountId);
   const genreNames = await genreNameMaps(deps.seerr);
   const seedsPerType = opts.seedsPerType ?? 12;
   const candidates = new Map<string, Candidate>();
@@ -397,6 +430,7 @@ export function selectVaried(candidates: ScoredCandidate[], count: number, newSh
 }
 
 export interface NewReleaseOptions {
+  accountId?: number;
   mediaType: MediaType;
   pastDays: number;
   futureDays: number;
@@ -406,7 +440,7 @@ export interface NewReleaseOptions {
 
 /** Recent and upcoming releases you don't have, ranked by fit with your taste. */
 export async function newReleases(deps: EngineDeps, opts: NewReleaseOptions): Promise<ScoredCandidate[]> {
-  const profile = await buildTasteProfile(deps);
+  const profile = await buildTasteProfile(deps, [], opts.accountId);
   const genreNames = await genreNameMaps(deps.seerr);
   const from = isoDate(-opts.pastDays);
   const to = isoDate(opts.futureDays);

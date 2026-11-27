@@ -26,6 +26,7 @@ import { plexTools } from "./tools/plex.js";
 import { recommendTools } from "./tools/recommend.js";
 import { runRecommendations } from "./recommend/queue.js";
 import { createWebServer } from "./web/server.js";
+import { createApiServer } from "./web/api.js";
 import { sabnzbdTools } from "./tools/sabnzbd.js";
 import { seerrTools } from "./tools/seerr.js";
 import { statusTools } from "./tools/status.js";
@@ -223,6 +224,14 @@ async function webCommand() {
     server.listen(port, host, () => resolve());
   });
   console.error(`[media-mcp] feed on http://${host}:${port}/`);
+  if (config.api) {
+    const api = createApiServer(ctx, config.api.key, redact);
+    await new Promise<void>((resolve, reject) => {
+      api.once("error", reject);
+      api.listen(config.api!.port, config.api!.host, () => resolve());
+    });
+    console.error(`[media-mcp] API on http://${config.api.host}:${config.api.port}/v1 (key required)`);
+  }
 }
 
 async function main() {

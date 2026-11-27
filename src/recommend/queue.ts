@@ -4,7 +4,7 @@
  * details, and tracking added titles until they are watched in Plex.
  */
 
-import type { Ctx } from "../context.js";
+import type { Ctx, UserQueue } from "../context.js";
 import type { MediaType } from "../clients/seerr.js";
 import { MEDIA_STATUS_NAME, isOwnedOrRequested, resultTitle } from "../clients/seerr.js";
 import { externalId, type PlexItem } from "../clients/plex.js";
@@ -27,11 +27,11 @@ async function mapLimit<T>(items: T[], limit: number, fn: (item: T) => Promise<v
 }
 
 /** Fetch feed details for the given ids that don't have them yet, and save them. */
-export async function fillDetails(ctx: Ctx, ids: string[]): Promise<void> {
+export async function fillDetails(ctx: Ctx, ids: string[], q: UserQueue = ctx.queueFor(1)): Promise<void> {
   if (!ctx.seerr || !ids.length) return;
   const seerr = ctx.seerr;
   const wanted = new Set(ids);
-  const missing = ctx.store.load().filter((r) => wanted.has(r.id) && !r.details);
+  const missing = q.store.load().filter((r) => wanted.has(r.id) && !r.details);
   const fetched = new Map<string, Recommendation["details"]>();
   await mapLimit(missing, 4, async (r) => {
     try {
@@ -40,27 +40,28 @@ export async function fillDetails(ctx: Ctx, ids: string[]): Promise<void> {
       // Leave it for the next attempt; the card still shows title, overview and reasons.
     }
   });
-  if (fetched.size) ctx.store.update((items) => { for (const r of items) if (fetched.has(r.id)) r.details = fetched.get(r.id); });
+  if (fetched.size) q.store.update((items) => { for (const r of items) if (fetched.has(r.id)) r.details = fetched.get(r.id); });
 }
 
 /**
  * Generate recommendations and put the new ones at the top of the feed.
  * Titles passed long enough ago can come back; everything else in the queue is skipped.
  */
-export async function runRecommendations(ctx: Ctx, opts: { mediaTypes: MediaType[]; perType: number }) {
+export async function runRecommendations(ctx: Ctx, opts: { mediaTypes: MediaType[]; perType: number }, q: UserQueue = ctx.queueFor(1)) {
   const deps = engineDeps(ctx);
   if (typeof deps === "string") throw new Error(deps);
-  const existing = ctx.store.load();
+  const existing = q.store.load();
   const { picks } = await generateRecommendations(deps, {
     mediaTypes: opts.mediaTypes,
     perType: opts.perType,
+    accountId: q.accountId,
     exclude: excludedIds(existing, ctx.config.passCooldownDays),
     rejected: existing.filter((r) => r.status === "rejected"),
   });
   const now = new Date().toISOString();
   const added: Recommendation[] = [];
   const returned: Recommendation[] = [];
-  ctx.store.update((items) => {
+  q.store.update((items) => {
     for (const pick of picks) {
       const id = recId(pick.mediaType, pick.tmdbId);
       const old = items.find((r) => r.id === id);
@@ -75,8 +76,8 @@ export async function runRecommendations(ctx: Ctx, opts: { mediaTypes: MediaType
       }
     }
   });
-  await fillDetails(ctx, [...added, ...returned].map((r) => r.id));
-  const pendingTotal = ctx.store.load().filter((r) => r.status === "pending").length;
+  await fillDetails(ctx, [...added, ...returned].map((r) => r.id), q);
+  const pendingTotal = q.store.load().filter((r) => r.status === "pending").length;
   return { added, returned, pendingTotal };
 }
 
@@ -88,7 +89,7 @@ function fromCandidate(c: ScoredCandidate, now: string): Recommendation {
   };
 }
 
-export type Decision = "approve" | "pass" | "reject" | "restore" | "watched";
+export type Decision = "approve" | "requested" | "pass" | "reject" | "restore" | "watched";
 
 export interface DecisionResult {
   id: string;
@@ -100,11 +101,11 @@ export interface DecisionResult {
 }
 
 /** Apply one decision to one queue item. */
-export async function decide(ctx: Ctx, id: string, decision: Decision, reason?: string): Promise<DecisionResult> {
-  const rec = ctx.store.load().find((r) => r.id === id);
+export async function decide(ctx: Ctx, id: string, decision: Decision, reason?: string, q: UserQueue = ctx.queueFor(1)): Promise<DecisionResult> {
+  const rec = q.store.load().find((r) => r.id === id);
   if (!rec) return { id, ok: false, message: "No recommendation with this id" };
   const now = new Date().toISOString();
-  const set = (patch: Partial<Recommendation>) => ctx.store.update((items) => { Object.assign(items.find((r) => r.id === id)!, patch); });
+  const set = (patch: Partial<Recommendation>) => q.store.update((items) => { Object.assign(items.find((r) => r.id === id)!, patch); });
 
   switch (decision) {
     case "approve": {
@@ -123,6 +124,11 @@ export async function decide(ctx: Ctx, id: string, decision: Decision, reason?: 
       set({ status: "added", decidedAt: now, seerrRequestId: requestId });
       return { id, ok: true, title: resultTitle(details), status: "added", message, seerrRequestId: requestId ?? null };
     }
+    case "requested":
+      // Already requested somewhere else (for example Seerr's own Request button).
+      if (rec.status === "added" || rec.status === "watched") return { id, ok: false, title: rec.title, message: `Already ${rec.status}` };
+      set({ status: "added", decidedAt: now });
+      return { id, ok: true, title: rec.title, status: "added", message: "Marked as added" };
     case "pass":
       if (rec.status !== "pending") return { id, ok: false, title: rec.title, message: `Only pending titles can be passed (this one is ${rec.status})` };
       set({ status: "passed", decidedAt: now, passCount: (rec.passCount ?? 0) + 1 });
@@ -160,8 +166,8 @@ function progressOf(records: QueueItem[]): number | undefined {
  * Titles Plex reports as watched (a movie played, or every episode of a show played)
  * are moved to "watched" in the store.
  */
-export async function refreshAdded(ctx: Ctx): Promise<Map<string, PipelineStatus>> {
-  const added = ctx.store.load().filter((r) => r.status === "added");
+export async function refreshAdded(ctx: Ctx, q: UserQueue = ctx.queueFor(1)): Promise<Map<string, PipelineStatus>> {
+  const added = q.store.load().filter((r) => r.status === "added");
   const out = new Map<string, PipelineStatus>();
   if (!added.length) return out;
   const wantMovies = added.some((r) => r.mediaType === "movie");
@@ -231,9 +237,28 @@ export async function refreshAdded(ctx: Ctx): Promise<Map<string, PipelineStatus
 
   if (nowWatched.length) {
     const now = new Date().toISOString();
-    ctx.store.update((items) => {
+    q.store.update((items) => {
       for (const r of items) if (nowWatched.includes(r.id)) Object.assign(r, { status: "watched", watchedAt: now, watchedBy: "plex" });
     });
   }
   return out;
+}
+
+/**
+ * Titles requested outside this tool (Seerr's Request button, another app)
+ * move from pending or passed to added, so the feed stays accurate.
+ */
+export async function reconcileRequested(ctx: Ctx, q: UserQueue = ctx.queueFor(1)): Promise<string[]> {
+  if (!ctx.seerr) return [];
+  const open = q.store.load().filter((r) => r.status === "pending" || r.status === "passed");
+  if (!open.length) return [];
+  const result = await ctx.seerr.listRequests({ filter: "all", take: 200, sort: "added" }).catch(() => undefined);
+  if (!result) return [];
+  const requested = new Set(result.results.map((r) => `${(r.type ?? r.media?.mediaType) === "tv" ? "t" : "m"}${r.media?.tmdbId}`));
+  const moved = open.filter((r) => requested.has(r.id)).map((r) => r.id);
+  if (moved.length) {
+    const now = new Date().toISOString();
+    q.store.update((items) => { for (const r of items) if (moved.includes(r.id)) Object.assign(r, { status: "added", decidedAt: now }); });
+  }
+  return moved;
 }

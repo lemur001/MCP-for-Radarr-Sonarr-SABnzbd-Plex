@@ -42,6 +42,8 @@ export interface PlexHistoryEntry {
   viewedAt: number;
   accountID: number;
   ratingKey?: string;
+  /** Episodes: "/library/metadata/<show ratingKey>". */
+  grandparentKey?: string;
 }
 
 type Container<T> = { MediaContainer: T };

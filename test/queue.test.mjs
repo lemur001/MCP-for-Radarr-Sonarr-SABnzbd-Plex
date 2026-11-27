@@ -26,6 +26,7 @@ function ctxWith({ plexMovies = [], plexShows = [], radarrMovies = [], radarrQue
   store.save(items);
   return {
     store,
+    queueFor: (accountId) => ({ accountId, store }),
     config: { region: "US", passCooldownDays: 28 },
     radarr: { getMovies: async () => radarrMovies, getAllQueue: async () => radarrQueue },
     sonarr: { getSeries: async () => [], getAllQueue: async () => [] },
