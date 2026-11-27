@@ -49,7 +49,7 @@ test("one heavily watched show does not supply every pick, and new titles get re
   const fromBig = picks.filter((p) => p.primarySeed === "Big Show").length;
   assert.ok(fromBig <= 2, `Big Show drove ${fromBig} of 4 picks`);
   assert.ok(picks.some((p) => p.tmdbId === 21), "the recent title is included");
-  assert.match(picks.find((p) => p.tmdbId === 10)?.reasons[0] ?? "", /900 episodes of Big Show, about 9 times through/);
+  assert.match(picks.find((p) => p.tmdbId === 10)?.reasons[0] ?? "", /^You played 900 episodes of Big Show \(about 9 times through\)/);
 });
 
 test("selectVaried fills the batch even when the seed cap is too tight", () => {

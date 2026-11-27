@@ -262,13 +262,19 @@ interface ScoreContext {
   exclude: Set<string>;
 }
 
+/** One seed as a verb phrase: "played 494 episodes of X (about 6 times through)". */
 function describeSeed(e: TasteEntry): string {
   if (e.mediaType === "tv") {
-    const passes = e.passes && e.passes >= 1.5 ? `, about ${Math.round(e.passes)} times through` : "";
-    return `you've played ${e.plays} episodes of ${e.title}${passes}`;
+    const passes = e.passes && e.passes >= 1.5 ? ` (about ${Math.round(e.passes)} times through)` : "";
+    return `played ${e.plays.toLocaleString("en-US")} episodes of ${e.title}${passes}`;
   }
   const name = e.year ? `${e.title} (${e.year})` : e.title;
-  return e.plays > 0 ? `you watched ${name}${e.plays > 1 ? ` ${e.plays} times` : ""}` : `${name} is in your library`;
+  return e.plays > 0 ? `watched ${name}${e.plays > 1 ? ` ${e.plays} times` : ""}` : `have ${name} in your library`;
+}
+
+/** "You played … and watched …": the reason a title was picked, without preamble. */
+export function seedReason(seeds: TasteEntry[]): string {
+  return `You ${seeds.slice(0, 2).map(describeSeed).join(" and ")}`;
 }
 
 /** Score a candidate, or return undefined when it should be dropped. */
@@ -303,7 +309,7 @@ function score(c: Candidate, ctx: ScoreContext): ScoredCandidate | undefined {
   const total = recSignal + 4 * genreScore + quality + recency - languagePenalty;
 
   const reasons: string[] = [];
-  if (seeds.length) reasons.push(`Recommended because ${seeds.slice(0, 2).map(describeSeed).join(" and ")}`);
+  if (seeds.length) reasons.push(seedReason(seeds));
   const topGenres = genreList.filter((g) => (affinity.get(g) ?? 0) >= 0.3).sort((a, b) => (affinity.get(b) ?? 0) - (affinity.get(a) ?? 0));
   if (topGenres.length) reasons.push(`Fits genres you watch most: ${topGenres.slice(0, 3).join(", ")}`);
   if (recency && ageDays < 0) reasons.push(`Not out yet: releases ${date}`);

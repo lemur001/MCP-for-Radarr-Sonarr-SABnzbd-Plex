@@ -80,6 +80,7 @@ export class RecommendationStore {
     const items = Array.isArray(data.items) ? data.items : [];
     // Version 1 called added items "approved".
     for (const item of items) if (item.status === "approved") item.status = "added";
+    for (const item of items) item.reasons = (item.reasons ?? []).map(modernizeReason);
     return items as Recommendation[];
   }
 
@@ -105,4 +106,20 @@ export function excludedIds(items: Recommendation[], passCooldownDays: number, n
   return new Set(items
     .filter((r) => r.status !== "passed" || now - Date.parse(r.decidedAt ?? r.createdAt) < cooldownMs)
     .map((r) => r.id));
+}
+
+/**
+ * Older reasons read "Recommended because you've played 494 episodes of X, about
+ * 6 times through and you watched Y". Rewrite them in the current wording.
+ */
+export function modernizeReason(reason: string): string {
+  if (!reason.startsWith("Recommended because ")) return reason;
+  const body = reason
+    .slice("Recommended because ".length)
+    .replace(/, about (\d+) times through/g, " (about $1 times through)")
+    .replace(/(\d{4,})/g, (n) => (/^(19|20)\d\d$/.test(n) ? n : Number(n).toLocaleString("en-US")))
+    .replace(/(^| and )you've played /g, "$1played ")
+    .replace(/(^| and )you watched /g, "$1watched ")
+    .replace(/(^| and )(.+?) is in your library/g, "$1have $2 in your library");
+  return `You ${body}`;
 }

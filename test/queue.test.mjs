@@ -73,3 +73,16 @@ test("streaming services are listed once each", async () => {
   assert.deepEqual(dedupeProviders(["Netflix", "Netflix Standard with Ads"]), ["Netflix"]);
   assert.deepEqual(dedupeProviders(["HBO Max Amazon Channel", "HBO Max"]), ["HBO Max"]);
 });
+
+test("older reason wording is rewritten when the queue loads", async () => {
+  const { modernizeReason } = await import("../dist/recommend/store.js");
+  assert.equal(
+    modernizeReason("Recommended because you've played 1656 episodes of It's Always Sunny in Philadelphia, about 9 times through and you've played 494 episodes of The League, about 6 times through"),
+    "You played 1,656 episodes of It's Always Sunny in Philadelphia (about 9 times through) and played 494 episodes of The League (about 6 times through)",
+  );
+  assert.equal(
+    modernizeReason("Recommended because you watched Criminal (2016) 2 times and you watched 57 Seconds (2023)"),
+    "You watched Criminal (2016) 2 times and watched 57 Seconds (2023)",
+  );
+  assert.equal(modernizeReason("Fits genres you watch most: comedy"), "Fits genres you watch most: comedy");
+});
