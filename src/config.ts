@@ -28,6 +28,12 @@ export interface Config {
   access?: { teamDomain: string; audience: string };
   /** HTTP mode without Access verification on a non-loopback address must be allowed explicitly. */
   allowUnauthenticated: boolean;
+  /** The web feed (media-mcp web). Loopback by default; reach it through tailscale serve or similar. */
+  web: { host: string; port: number; allowRemote: boolean };
+  /** Two-letter country code for streaming services and age ratings. */
+  region: string;
+  /** Days before a passed title may be suggested again. */
+  passCooldownDays: number;
   secrets: string[];
 }
 
@@ -86,6 +92,13 @@ export function loadConfig(env: NodeJS.ProcessEnv = process.env): Config {
       ? { teamDomain: get("CF_ACCESS_TEAM_DOMAIN"), audience: get("CF_ACCESS_AUD") }
       : undefined,
     allowUnauthenticated: /^(true|1)$/i.test(get("MEDIA_MCP_ALLOW_UNAUTHENTICATED")),
+    web: {
+      host: get("MEDIA_MCP_WEB_HOST") || "127.0.0.1",
+      port: Number(get("MEDIA_MCP_WEB_PORT") || "3001"),
+      allowRemote: /^(true|1)$/i.test(get("MEDIA_MCP_WEB_ALLOW_REMOTE")),
+    },
+    region: (get("MEDIA_MCP_REGION") || "US").toUpperCase(),
+    passCooldownDays: Math.max(0, Number(get("MEDIA_MCP_PASS_COOLDOWN_DAYS") || "28")),
     secrets: [],
   };
   if (Boolean(get("CF_ACCESS_TEAM_DOMAIN")) !== Boolean(get("CF_ACCESS_AUD"))) {

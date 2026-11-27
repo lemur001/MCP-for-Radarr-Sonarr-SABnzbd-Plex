@@ -108,7 +108,7 @@ test("radarr_add_movie uses the library's own profile and root folder, and refus
   }
 });
 
-test("recommend_approve requests in Seerr once, and skips titles Seerr already has", async () => {
+test("recommend_approve requests in Seerr once, marks titles added, and skips titles Seerr already has", async () => {
   const seerr = (call) => {
     if (call.path === "/api/v1/movie/100") return { id: 100, title: "Wanted" };
     if (call.path === "/api/v1/movie/200") return { id: 200, title: "Already Here", mediaInfo: { id: 1, tmdbId: 200, status: 5 } };
@@ -119,22 +119,20 @@ test("recommend_approve requests in Seerr once, and skips titles Seerr already h
   try {
     const file = join(stack.dataDir, "recommendations.json");
     const base = { overview: "", genres: [], score: 1, reasons: [], status: "pending", createdAt: "2026-01-01" };
-    writeFileSync(file, JSON.stringify({ version: 1, items: [
+    writeFileSync(file, JSON.stringify({ version: 2, items: [
       { ...base, id: "m100", mediaType: "movie", tmdbId: 100, title: "Wanted" },
       { ...base, id: "m200", mediaType: "movie", tmdbId: 200, title: "Already Here" },
     ] }));
 
-    const result = data(await stack.call("recommend_approve", { ids: ["m100", "m200", "m999"] }));
-    assert.equal(result.results[0].seerrRequestId, 55);
-    assert.equal(result.results[1].seerrRequestId, null);
-    assert.equal(result.results[2].ok, false);
+    const { results } = data(await stack.call("recommend_approve", { ids: ["m100", "m200", "m999"] }));
+    assert.equal(results[0].seerrRequestId, 55);
+    assert.equal(results[1].seerrRequestId, null);
+    assert.equal(results[2].ok, false);
 
     const posts = stack.calls.filter((c) => c.method === "POST");
     assert.equal(posts.length, 1);
     assert.deepEqual(posts[0].body, { mediaType: "movie", mediaId: 100 });
-
-    const stored = JSON.parse(readFileSync(file, "utf8")).items;
-    assert.deepEqual(stored.map((r) => r.status), ["approved", "approved"]);
+    assert.deepEqual(JSON.parse(readFileSync(file, "utf8")).items.map((r) => r.status), ["added", "added"]);
 
     const again = data(await stack.call("recommend_approve", { ids: ["m100"] }));
     assert.equal(again.results[0].ok, false);
@@ -144,19 +142,34 @@ test("recommend_approve requests in Seerr once, and skips titles Seerr already h
   }
 });
 
-test("recommend_reject marks pending items and reports ids that were not pending", async () => {
+test("pass, reject, restore and mark watched move titles between views", async () => {
   const stack = await startStack({ seerr: seerrStatus, plex: plexRoutes() });
   try {
     const file = join(stack.dataDir, "recommendations.json");
+    const base = { mediaType: "tv", overview: "", genres: ["drama"], score: 1, reasons: [], status: "pending", createdAt: "2026-01-01" };
     writeFileSync(file, JSON.stringify({ version: 1, items: [
-      { id: "t1", mediaType: "tv", tmdbId: 1, title: "Nope", overview: "", genres: ["Drama"], score: 1, reasons: [], status: "pending", createdAt: "x" },
+      { ...base, id: "t1", tmdbId: 1, title: "One" },
+      { ...base, id: "t2", tmdbId: 2, title: "Two" },
+      { ...base, id: "t3", tmdbId: 3, title: "Three", status: "approved" },
     ] }));
-    const result = data(await stack.call("recommend_reject", { ids: ["t1", "t2"], reason: "not my thing" }));
-    assert.deepEqual(result.rejected, ["t1 Nope"]);
-    assert.deepEqual(result.notPending, ["t2"]);
-    const stored = JSON.parse(readFileSync(file, "utf8")).items[0];
-    assert.equal(stored.status, "rejected");
-    assert.equal(stored.rejectReason, "not my thing");
+    const status = () => Object.fromEntries(JSON.parse(readFileSync(file, "utf8")).items.map((r) => [r.id, r.status]));
+
+    await stack.call("recommend_pass", { ids: ["t1"] });
+    assert.equal(status().t3, "added", "version 1 'approved' is saved back as added");
+    await stack.call("recommend_reject", { ids: ["t2"], reason: "not my thing" });
+    assert.deepEqual(status(), { t1: "passed", t2: "rejected", t3: "added" });
+
+    const bad = data(await stack.call("recommend_pass", { ids: ["t2"] }));
+    assert.equal(bad.results[0].ok, false, "a rejected title cannot be passed");
+
+    await stack.call("recommend_restore", { ids: ["t2"] });
+    await stack.call("recommend_mark_watched", { ids: ["t3"] });
+    assert.deepEqual(status(), { t1: "passed", t2: "pending", t3: "watched" });
+
+    const feed = data(await stack.call("recommend_list", {}));
+    assert.deepEqual(feed.items.map((i) => i.id), ["t2"]);
+    const passed = data(await stack.call("recommend_list", { view: "passed" }));
+    assert.deepEqual(passed.items.map((i) => i.id), ["t1"]);
   } finally {
     await stack.close();
   }

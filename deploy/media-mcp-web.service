@@ -1,0 +1,12 @@
+[Unit]
+Description=media-mcp recommendation feed page
+After=network-online.target
+
+[Service]
+WorkingDirectory=@REPO@
+ExecStart=@NODE@ @REPO@/dist/index.js web
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

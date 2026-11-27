@@ -1,53 +1,55 @@
 import type { Ctx } from "../context.js";
 import type { MediaType } from "../clients/seerr.js";
-import { MEDIA_STATUS_NAME, isOwnedOrRequested, resultTitle } from "../clients/seerr.js";
-import { buildTasteProfile, generateRecommendations, newReleases } from "../recommend/engine.js";
-import type { EngineDeps, ScoredCandidate } from "../recommend/engine.js";
-import type { Recommendation, RecStatus } from "../recommend/store.js";
-import { recId } from "../recommend/store.js";
+import { buildTasteProfile, newReleases } from "../recommend/engine.js";
+import type { EngineDeps } from "../recommend/engine.js";
+import { decide, engineDeps, refreshAdded, runRecommendations, type Decision, type PipelineStatus } from "../recommend/queue.js";
+import { REC_STATUSES, excludedIds, recId, type Recommendation, type RecStatus } from "../recommend/store.js";
 import { ADDS_MEDIA, LOCAL_WRITE, READ_ONLY, ToolDef, clampInt, jsonText, stringArg, textError } from "../util.js";
-
-function engineDeps(ctx: Ctx): EngineDeps | string {
-  if (!ctx.plex) return "Plex is not configured (PLEX_URL, PLEX_TOKEN); recommendations are built from Plex watch history.";
-  if (!ctx.seerr) return "Seerr is not configured (SEERR_URL, SEERR_API_KEY); recommendations come from Seerr.";
-  return { plex: ctx.plex, seerr: ctx.seerr, radarr: ctx.radarr, sonarr: ctx.sonarr };
-}
 
 function mediaTypesArg(value: unknown): MediaType[] {
   return value === "movie" ? ["movie"] : value === "tv" ? ["tv"] : ["movie", "tv"];
 }
 
-function toRecommendation(c: ScoredCandidate): Recommendation {
-  return { id: recId(c.mediaType, c.tmdbId), ...c, status: "pending", createdAt: new Date().toISOString() };
-}
-
-function present(r: Recommendation) {
+export function present(r: Recommendation, pipeline?: PipelineStatus) {
+  const d = r.details;
   return {
-    id: r.id, type: r.mediaType, title: r.title, year: r.year ?? null, releaseDate: r.releaseDate ?? null,
-    genres: r.genres, rating: r.rating ?? null, why: r.reasons, overview: r.overview, status: r.status,
+    id: r.id, type: r.mediaType, title: r.title, year: r.year ?? null, status: r.status,
+    ...(pipeline ? { progress: pipeline.label + (pipeline.progress !== undefined ? ` (${pipeline.progress}%)` : "") } : {}),
+    releaseDate: r.releaseDate ?? null, genres: r.genres, rating: r.rating ?? null,
+    ...(d ? {
+      length: r.mediaType === "movie" ? (d.runtimeMinutes ? `${d.runtimeMinutes} min` : null) : (d.seasons ? `${d.seasons} season${d.seasons > 1 ? "s" : ""}` : null),
+      certification: d.certification ?? null,
+      starring: d.cast.slice(0, 4),
+      [r.mediaType === "movie" ? "director" : "createdBy"]: d.directors,
+      streamingOn: d.streaming,
+      trailer: d.trailerYoutubeKey ? `https://www.youtube.com/watch?v=${d.trailerYoutubeKey}` : null,
+    } : {}),
+    why: r.reasons, overview: r.overview,
+    ...(r.passCount ? { timesPassed: r.passCount } : {}),
     ...(r.rejectReason ? { rejectReason: r.rejectReason } : {}),
   };
 }
 
-/** Generate recommendations and add the new ones to the pending queue. Shared by the tool and the weekly timer. */
-export async function runRecommendations(ctx: Ctx, opts: { mediaTypes: MediaType[]; perType: number }) {
-  const deps = engineDeps(ctx);
-  if (typeof deps === "string") throw new Error(deps);
-  const existing = ctx.store.load();
-  const { picks } = await generateRecommendations(deps, {
-    mediaTypes: opts.mediaTypes,
-    perType: opts.perType,
-    exclude: new Set(existing.map((r) => r.id)),
-    rejected: existing.filter((r) => r.status === "rejected"),
-  });
-  const added = picks.map(toRecommendation);
-  ctx.store.update((items) => { items.push(...added); });
-  return { added, pendingTotal: existing.filter((r) => r.status === "pending").length + added.length };
-}
-
 export function recommendTools(ctx: Ctx): ToolDef[] {
   if (!ctx.plex || !ctx.seerr) return [];
-  const seerr = ctx.seerr;
+  const idsProp = { ids: { type: "array", items: { type: "string" }, description: "Recommendation ids, like m12345 or t6789" } };
+  const decisionTool = (name: string, decision: Decision, description: string, annotations = LOCAL_WRITE, extra: Record<string, unknown> = {}): ToolDef => ({
+    tool: { name, description, inputSchema: { type: "object", properties: { ...idsProp, ...extra }, required: ["ids"] }, annotations },
+    async handler(args) {
+      const ids = args.ids as string[];
+      if (!ids.length) return textError("ids must not be empty");
+      const results = [];
+      for (const id of ids) {
+        try {
+          results.push(await decide(ctx, id, decision, stringArg(args, "reason")));
+        } catch (error) {
+          results.push({ id, ok: false, message: error instanceof Error ? error.message : String(error) });
+        }
+      }
+      return jsonText({ results });
+    },
+  });
+
   return [
     {
       tool: {
@@ -73,7 +75,7 @@ export function recommendTools(ctx: Ctx): ToolDef[] {
     {
       tool: {
         name: "recommend_generate",
-        description: "Find new movies and shows to suggest, based on Plex watch history, and add them to the pending queue for approval. Never suggests anything already in Plex, Radarr, Sonarr or Seerr, or anything suggested before.",
+        description: "Find new movies and shows based on Plex watch history and add them to the top of the feed. Never suggests anything already in Plex, Radarr, Sonarr or Seerr, rejected, or already in the feed. Passed titles can return after the cooldown if they still fit.",
         inputSchema: {
           type: "object",
           properties: {
@@ -85,111 +87,47 @@ export function recommendTools(ctx: Ctx): ToolDef[] {
       },
       async handler(args) {
         const result = await runRecommendations(ctx, { mediaTypes: mediaTypesArg(args.mediaType), perType: clampInt(args.count, 5, 1, 20) });
+        const fresh = ctx.store.load().filter((r) => [...result.added, ...result.returned].some((x) => x.id === r.id));
         return jsonText({
-          added: result.added.length,
+          new: result.added.length,
+          backAfterPassing: result.returned.length,
           pendingTotal: result.pendingTotal,
-          recommendations: result.added.map(present),
-          next: "Approve with recommend_approve (requests it in Seerr and starts the download) or reject with recommend_reject.",
+          recommendations: fresh.map((r) => present(r)),
+          next: "recommend_approve requests a title and starts the download, recommend_pass skips it for now, recommend_reject removes it for good.",
         });
       },
     },
     {
       tool: {
         name: "recommend_list",
-        description: "Show the recommendation queue: pending ones waiting for a decision, or past approvals and rejections.",
+        description: "The recommendation feed, newest first. Default view is the feed: pending titles plus added ones (with download/Plex progress) until they are watched. Other views: passed, rejected, watched, all.",
         inputSchema: {
           type: "object",
           properties: {
-            status: { type: "string", enum: ["pending", "approved", "rejected", "all"], description: "Default pending" },
-            limit: { type: "number", description: "Default 50" },
+            view: { type: "string", enum: ["feed", ...REC_STATUSES, "all"], description: "Default feed" },
+            limit: { type: "number", description: "Default 30" },
           },
         },
         annotations: READ_ONLY,
       },
       async handler(args) {
-        const status = (stringArg(args, "status") ?? "pending") as RecStatus | "all";
-        const items = ctx.store.load().filter((r) => status === "all" || r.status === status);
-        const sorted = status === "pending" ? items.sort((a, b) => b.score - a.score) : items.sort((a, b) => (b.decidedAt ?? b.createdAt).localeCompare(a.decidedAt ?? a.createdAt));
-        return jsonText({ count: items.length, items: sorted.slice(0, clampInt(args.limit, 50, 1, 500)).map(present) });
+        const view = stringArg(args, "view") ?? "feed";
+        const pipeline = view === "feed" || view === "added" ? await refreshAdded(ctx) : new Map();
+        const items = ctx.store.load()
+          .filter((r) => view === "all" || (view === "feed" ? r.status === "pending" || r.status === "added" : r.status === (view as RecStatus)))
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        return jsonText({ view, count: items.length, items: items.slice(0, clampInt(args.limit, 30, 1, 500)).map((r) => present(r, pipeline.get(r.id))) });
       },
     },
-    {
-      tool: {
-        name: "recommend_approve",
-        description: "Approve pending recommendations by id (like m12345 or t6789). Each is requested in Seerr, which sends it to Radarr or Sonarr and starts the download.",
-        inputSchema: { type: "object", properties: { ids: { type: "array", items: { type: "string" }, description: "Recommendation ids" } }, required: ["ids"] },
-        annotations: ADDS_MEDIA,
-      },
-      async handler(args) {
-        const ids = args.ids as string[];
-        if (!ids.length) return textError("ids must not be empty");
-        const results: unknown[] = [];
-        for (const id of ids) {
-          const rec = ctx.store.load().find((r) => r.id === id);
-          if (!rec) { results.push({ id, ok: false, error: "no recommendation with this id" }); continue; }
-          if (rec.status !== "pending") { results.push({ id, title: rec.title, ok: false, error: `already ${rec.status}` }); continue; }
-          try {
-            const details = await seerr.details(rec.mediaType, rec.tmdbId);
-            let requestId: number | undefined;
-            let note: string;
-            if (isOwnedOrRequested(details)) {
-              note = `already ${MEDIA_STATUS_NAME[details.mediaInfo!.status]} in Seerr, nothing new requested`;
-            } else {
-              const created = await seerr.createRequest({ mediaType: rec.mediaType, mediaId: rec.tmdbId, ...(rec.mediaType === "tv" ? { seasons: "all" as const } : {}) });
-              requestId = created.id;
-              note = "requested in Seerr and sent for download";
-            }
-            ctx.store.update((items) => {
-              const r = items.find((x) => x.id === id)!;
-              r.status = "approved";
-              r.decidedAt = new Date().toISOString();
-              r.seerrRequestId = requestId;
-            });
-            results.push({ id, title: resultTitle(details), ok: true, result: note, seerrRequestId: requestId ?? null });
-          } catch (error) {
-            results.push({ id, title: rec.title, ok: false, error: error instanceof Error ? error.message : String(error) });
-          }
-        }
-        return jsonText({ results, next: "Use media_track to follow a title through download and into Plex." });
-      },
-    },
-    {
-      tool: {
-        name: "recommend_reject",
-        description: "Reject pending recommendations by id. They are never suggested again, and their genres count slightly against future picks.",
-        inputSchema: {
-          type: "object",
-          properties: {
-            ids: { type: "array", items: { type: "string" }, description: "Recommendation ids" },
-            reason: { type: "string", description: "Optional note, kept with the rejection" },
-          },
-          required: ["ids"],
-        },
-        annotations: LOCAL_WRITE,
-      },
-      async handler(args) {
-        const ids = new Set(args.ids as string[]);
-        const reason = stringArg(args, "reason");
-        const changed = ctx.store.update((items) => {
-          const hit: string[] = [];
-          for (const r of items) {
-            if (ids.has(r.id) && r.status === "pending") {
-              r.status = "rejected";
-              r.decidedAt = new Date().toISOString();
-              if (reason) r.rejectReason = reason;
-              hit.push(`${r.id} ${r.title}`);
-            }
-          }
-          return hit;
-        });
-        const missed = [...ids].filter((id) => !changed.some((c) => c.startsWith(`${id} `)));
-        return jsonText({ rejected: changed, ...(missed.length ? { notPending: missed } : {}) });
-      },
-    },
+    decisionTool("recommend_approve", "approve", "Approve recommendations: each is requested in Seerr (which sends it to Radarr or Sonarr and starts the download) and stays in the feed as added until watched.", ADDS_MEDIA),
+    decisionTool("recommend_pass", "pass", "Pass on recommendations for now. They leave the feed but can come back after the cooldown if they still fit your watch history."),
+    decisionTool("recommend_reject", "reject", "Reject recommendations for good. They are never suggested again, and their genres count slightly against future picks.", LOCAL_WRITE, { reason: { type: "string", description: "Optional note kept with the rejection" } }),
+    decisionTool("recommend_restore", "restore", "Put rejected or passed recommendations back at the top of the feed."),
+    decisionTool("recommend_mark_watched", "watched", "Mark recommendations as watched (for titles watched outside Plex). They drop off the feed."),
     {
       tool: {
         name: "recommend_new_releases",
-        description: "Movies or shows released recently or coming soon that you don't have, ranked by how well they fit your Plex watch history. Does not add anything to the queue unless save is true.",
+        description: "Movies or shows released recently or coming soon that you don't have, ranked by how well they fit your Plex watch history. Does not add anything to the feed unless save is true.",
         inputSchema: {
           type: "object",
           properties: {
@@ -197,7 +135,7 @@ export function recommendTools(ctx: Ctx): ToolDef[] {
             pastDays: { type: "number", description: "Released within this many days (default 60)" },
             futureDays: { type: "number", description: "Or releasing within this many days (default 90)" },
             count: { type: "number", description: "Default 15, max 40" },
-            save: { type: "boolean", description: "Add the results to the pending queue (default false)" },
+            save: { type: "boolean", description: "Add the results to the feed (default false)" },
           },
         },
         annotations: LOCAL_WRITE,
@@ -211,18 +149,23 @@ export function recommendTools(ctx: Ctx): ToolDef[] {
           pastDays: clampInt(args.pastDays, 60, 0, 730),
           futureDays: clampInt(args.futureDays, 90, 0, 730),
           count: clampInt(args.count, 15, 1, 40),
-          exclude: new Set(existing.filter((r) => r.status !== "pending").map((r) => r.id)),
+          exclude: excludedIds(existing.filter((r) => r.status !== "pending"), ctx.config.passCooldownDays),
         });
         let saved = 0;
         if (args.save === true) {
           const known = new Set(existing.map((r) => r.id));
-          const fresh = picks.filter((p) => !known.has(recId(p.mediaType, p.tmdbId))).map(toRecommendation);
+          const now = new Date().toISOString();
+          const fresh: Recommendation[] = picks.filter((p) => !known.has(recId(p.mediaType, p.tmdbId))).map((p) => ({
+            id: recId(p.mediaType, p.tmdbId), mediaType: p.mediaType, tmdbId: p.tmdbId, title: p.title, year: p.year,
+            releaseDate: p.releaseDate, overview: p.overview, genres: p.genres, rating: p.rating, score: p.score,
+            reasons: p.reasons, status: "pending", createdAt: now,
+          }));
           ctx.store.update((items) => { items.push(...fresh); });
           saved = fresh.length;
         }
         return jsonText({
           count: picks.length,
-          ...(args.save === true ? { savedToQueue: saved } : {}),
+          ...(args.save === true ? { savedToFeed: saved } : {}),
           releases: picks.map((p) => ({ id: recId(p.mediaType, p.tmdbId), title: p.title, releaseDate: p.releaseDate ?? null, genres: p.genres, rating: p.rating ?? null, why: p.reasons, overview: p.overview })),
         });
       },

@@ -21,7 +21,7 @@ MEDIA_MCP_PORT=3000        # any free port
 Then install it as a service:
 
 ```bash
-deploy/install-http-service.sh
+deploy/install-service.sh http
 curl -s http://127.0.0.1:3000/health
 ```
 

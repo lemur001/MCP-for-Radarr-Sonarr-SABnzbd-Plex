@@ -3,7 +3,8 @@
  * MCP server for a home media stack: Radarr, Sonarr, SABnzbd, Plex and Seerr.
  *
  *   media-mcp                 run the MCP server (stdio, or HTTP with MCP_TRANSPORT=http)
- *   media-mcp recommend [n]   add n new recommendations per type to the queue and exit
+ *   media-mcp recommend [n]   add n new recommendations per type to the feed and exit
+ *   media-mcp web             serve the recommendation feed page (127.0.0.1:3001 by default)
  *
  * Server setup, argument checks, read-only mode and the HTTP transport are
  * adapted from mcp-arr (https://github.com/aplaceforallmystuff/mcp-arr, MIT,
@@ -22,7 +23,9 @@ import { createContext } from "./context.js";
 import { createRedactor, ToolArgumentError, validateToolArgs } from "./security.js";
 import { radarrTools, sonarrTools } from "./tools/arr.js";
 import { plexTools } from "./tools/plex.js";
-import { recommendTools, runRecommendations } from "./tools/recommend.js";
+import { recommendTools } from "./tools/recommend.js";
+import { runRecommendations } from "./recommend/queue.js";
+import { createWebServer } from "./web/server.js";
 import { sabnzbdTools } from "./tools/sabnzbd.js";
 import { seerrTools } from "./tools/seerr.js";
 import { statusTools } from "./tools/status.js";
@@ -135,6 +138,10 @@ async function startHttpServer() {
     console.error("[media-mcp] HTTP mode has no authentication. Do not expose this port to the internet.");
   }
   const httpServer = createServer(async (req, res) => {
+    // One log line per request: status, who (from the Access token), and the MCP method or tool.
+    let who = "-";
+    let what = "";
+    res.on("finish", () => console.error(`[media-mcp] ${req.method} ${req.url} ${res.statusCode} ${who}${what ? ` ${what}` : ""}`));
     const url = new URL(req.url ?? "/", `http://${req.headers.host || `${host}:${port}`}`);
     if (url.pathname === "/health" && req.method === "GET") {
       res.writeHead(200, { "Content-Type": "application/json" });
@@ -149,12 +156,26 @@ async function startHttpServer() {
     if (verifier) {
       try {
         const header = req.headers["cf-access-jwt-assertion"];
-        await verifier.verify(Array.isArray(header) ? header[0] : header);
+        const claims = await verifier.verify(Array.isArray(header) ? header[0] : header);
+        who = String(claims.email ?? claims.sub ?? "authenticated");
       } catch (error) {
         res.writeHead(error instanceof AccessError ? 403 : 503, { "Content-Type": "application/json" });
         res.end(JSON.stringify({ error: error instanceof Error ? error.message : "Access check failed" }));
         return;
       }
+    }
+    // Read the body once so the log can name the MCP method; the transport takes it pre-parsed.
+    let parsedBody: unknown;
+    if (req.method === "POST") {
+      let raw = "";
+      for await (const chunk of req) raw += chunk;
+      try {
+        parsedBody = raw ? JSON.parse(raw) : undefined;
+      } catch {
+        parsedBody = undefined;
+      }
+      const first = (Array.isArray(parsedBody) ? parsedBody[0] : parsedBody) as { method?: string; params?: { name?: string } } | undefined;
+      if (first?.method) what = first.method === "tools/call" && first.params?.name ? `tools/call ${first.params.name}` : first.method;
     }
     // Stateless: a fresh server and transport per request (see mcp-arr for why).
     const requestServer = buildServer();
@@ -165,7 +186,7 @@ async function startHttpServer() {
     });
     try {
       await requestServer.connect(transport);
-      await transport.handleRequest(req, res);
+      await transport.handleRequest(req, res, parsedBody);
     } catch (error) {
       if (!res.headersSent) {
         res.statusCode = 500;
@@ -182,15 +203,36 @@ async function startHttpServer() {
 
 async function recommendCommand(argv: string[]) {
   const perType = Math.max(1, Math.min(20, Number(argv[0] ?? "5") || 5));
-  const { added, pendingTotal } = await runRecommendations(ctx, { mediaTypes: ["movie", "tv"], perType });
-  console.log(`[media-mcp] ${new Date().toISOString()} added ${added.length} recommendations, ${pendingTotal} pending`);
-  for (const r of added) console.log(`  ${r.id.padEnd(9)} ${r.mediaType === "movie" ? "Movie" : "TV   "}  ${r.title}${r.year ? ` (${r.year})` : ""}`);
+  const { added, returned, pendingTotal } = await runRecommendations(ctx, { mediaTypes: ["movie", "tv"], perType });
+  console.log(`[media-mcp] ${new Date().toISOString()} ${added.length} new, ${returned.length} back after passing, ${pendingTotal} pending`);
+  for (const r of [...added, ...returned]) console.log(`  ${r.id.padEnd(9)} ${r.mediaType === "movie" ? "Movie" : "TV   "}  ${r.title}${r.year ? ` (${r.year})` : ""}`);
+}
+
+async function webCommand() {
+  const { host, port, allowRemote } = config.web;
+  if (!LOOPBACK.has(host) && !allowRemote) {
+    throw new Error(
+      `The feed page has no login, so it only listens on 127.0.0.1 unless MEDIA_MCP_WEB_ALLOW_REMOTE=true. ` +
+      `To reach it from your devices, use tailscale serve (see docs/feed.md).`,
+    );
+  }
+  if (!ctx.plex || !ctx.seerr) console.error("[media-mcp] Plex and Seerr must be configured for recommendations; the feed will be empty.");
+  const server = createWebServer(ctx, redact);
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(port, host, () => resolve());
+  });
+  console.error(`[media-mcp] feed on http://${host}:${port}/`);
 }
 
 async function main() {
   const [command, ...rest] = process.argv.slice(2);
   if (command === "recommend") {
     await recommendCommand(rest);
+    return;
+  }
+  if (command === "web") {
+    await webCommand();
     return;
   }
   if (config.transport === "http") {
