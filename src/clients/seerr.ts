@@ -116,6 +116,14 @@ export class SeerrClient {
     return this.request(`/search?query=${encodeURIComponent(query)}&page=${page}`);
   }
 
+  person(personId: number): Promise<{ id: number; name: string; profilePath?: string; knownForDepartment?: string }> {
+    return this.request(`/person/${pathId(personId)}`);
+  }
+
+  personCredits(personId: number): Promise<{ cast: Array<SeerrResult & { popularity?: number }>; crew: Array<SeerrResult & { job?: string }> }> {
+    return this.request(`/person/${pathId(personId)}/combined_credits`);
+  }
+
   genres(mediaType: MediaType): Promise<Array<{ id: number; name: string }>> {
     return this.request(`/genres/${mediaType}`);
   }

@@ -4,12 +4,14 @@ import { RadarrClient, SonarrClient } from "./clients/arr.js";
 import { PlexClient } from "./clients/plex.js";
 import { SabnzbdClient } from "./clients/sabnzbd.js";
 import { SeerrClient } from "./clients/seerr.js";
-import { RecommendationStore } from "./recommend/store.js";
+import { ProfileStore, RecommendationStore } from "./recommend/store.js";
 
 /** One person's recommendation queue, keyed by their Plex server account id (owner = 1). */
 export interface UserQueue {
   accountId: number;
   store: RecommendationStore;
+  /** People this user marked as favorites or "not for me". */
+  profile: ProfileStore;
 }
 
 export interface Ctx {
@@ -36,9 +38,8 @@ export function createContext(config: Config): Ctx {
     store: ownerStore,
     queueFor(accountId: number): UserQueue {
       // The owner keeps the original file, so existing queues carry over.
-      return accountId === 1
-        ? { accountId, store: ownerStore }
-        : { accountId, store: new RecommendationStore(join(config.dataDir, "users", String(accountId))) };
+      const dir = accountId === 1 ? config.dataDir : join(config.dataDir, "users", String(accountId));
+      return { accountId, store: accountId === 1 ? ownerStore : new RecommendationStore(dir), profile: new ProfileStore(dir) };
     },
   };
 }

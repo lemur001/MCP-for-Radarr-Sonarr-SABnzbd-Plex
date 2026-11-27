@@ -9,17 +9,21 @@
  *   GET  /v1/users/:plexId/titles?ids=m123,t456       queue state for specific titles
  *   POST /v1/users/:plexId/items/:id/:decision          approve|requested|pass|reject|restore|watched
  *   POST /v1/users/:plexId/generate                      { "count": 5 }
+ *   POST /v1/users/:plexId/rate                          { "mediaType": "movie", "tmdbId": 1, "rating": "loved" | "liked" | "ok" | "disliked" | null }
+ *   GET  /v1/users/:plexId/people/:personId              your rating of a person
+ *   POST /v1/users/:plexId/people/:personId              { "rating": "favorite" | "avoid" | null }
+ *   GET  /v1/users/:plexId/taste                         learned taste plus your ratings
  */
 
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { timingSafeEqual } from "node:crypto";
 import type { Ctx, UserQueue } from "../context.js";
-import { decide, fillDetails, reconcileRequested, refreshAdded, runRecommendations, type Decision } from "../recommend/queue.js";
-import { REC_STATUSES, type Recommendation } from "../recommend/store.js";
+import { decide, fillDetails, ratePerson, rateTitle, reconcileRequested, refreshAdded, runRecommendations, tasteSummary, type Decision } from "../recommend/queue.js";
+import { RATINGS, REC_STATUSES, type PersonRating, type Rating, type Recommendation } from "../recommend/store.js";
 import { fetchJson } from "../util.js";
 
 const DECISIONS: Decision[] = ["approve", "requested", "pass", "reject", "restore", "watched"];
-const VIEWS = ["feed", "passed", "rejected", "watched"];
+const VIEWS = ["feed", "passed", "rejected", "watched", "rated"];
 
 function send(res: ServerResponse, status: number, body: unknown) {
   res.writeHead(status, { "Content-Type": "application/json", "Cache-Control": "no-store" });
@@ -79,7 +83,8 @@ export function createApiServer(ctx: Ctx, key: string, redact: (text: string) =>
         const view = VIEWS.includes(url.searchParams.get("view") ?? "") ? url.searchParams.get("view")! : "feed";
         await reconcileRequested(ctx, q);
         const pipeline = view === "feed" ? await refreshAdded(ctx, q) : new Map();
-        const wanted = (r: Recommendation) => (view === "feed" ? r.status === "pending" || r.status === "added" : r.status === view);
+        const wanted = (r: Recommendation) =>
+          view === "feed" ? r.status === "pending" || r.status === "added" : view === "rated" ? r.status === "seen" : r.status === view;
         await fillDetails(ctx, sortNewest(q.store.load().filter(wanted)).filter((r) => !r.details).slice(0, 24).map((r) => r.id), q);
         const all = q.store.load();
         return send(res, 200, {
@@ -93,7 +98,17 @@ export function createApiServer(ctx: Ctx, key: string, redact: (text: string) =>
       if (req.method === "GET" && rest === "titles") {
         const ids = new Set((url.searchParams.get("ids") ?? "").split(",").filter((id) => /^[mt]\d{1,10}$/.test(id)).slice(0, 100));
         const items = q.store.load().filter((r) => ids.has(r.id));
-        return send(res, 200, { items: items.map((r) => ({ id: r.id, status: r.status, reasons: r.reasons, passCount: r.passCount ?? 0 })) });
+        return send(res, 200, { items: items.map((r) => ({ id: r.id, status: r.status, reasons: r.reasons, passCount: r.passCount ?? 0, myRating: r.myRating ?? null })) });
+      }
+
+      if (req.method === "GET" && rest === "taste") {
+        return send(res, 200, await tasteSummary(ctx, q));
+      }
+
+      const person = rest.match(/^people\/(\d{1,10})$/);
+      if (req.method === "GET" && person) {
+        const found = q.profile.people().find((p) => p.id === Number(person[1]));
+        return send(res, 200, { rating: found?.rating ?? null });
       }
 
       if (req.method === "POST") {
@@ -105,6 +120,18 @@ export function createApiServer(ctx: Ctx, key: string, redact: (text: string) =>
           if (!DECISIONS.includes(decision)) return send(res, 400, { error: `Unknown action ${item[2]}` });
           const result = await decide(ctx, item[1], decision, typeof body.reason === "string" ? body.reason.slice(0, 300) : undefined, q);
           return send(res, result.ok ? 200 : 409, result);
+        }
+        if (rest === "rate") {
+          const mediaType = body.mediaType === "tv" ? "tv" : body.mediaType === "movie" ? "movie" : undefined;
+          const tmdbId = Number(body.tmdbId);
+          const rating = body.rating === null ? null : RATINGS.includes(body.rating as Rating) ? (body.rating as Rating) : undefined;
+          if (!mediaType || !Number.isSafeInteger(tmdbId) || tmdbId <= 0 || rating === undefined) return send(res, 400, { error: "Need mediaType, tmdbId and rating" });
+          return send(res, 200, await rateTitle(ctx, q, mediaType, tmdbId, rating));
+        }
+        if (person) {
+          const rating = body.rating === null ? null : body.rating === "favorite" || body.rating === "avoid" ? (body.rating as PersonRating) : undefined;
+          if (rating === undefined) return send(res, 400, { error: "rating must be favorite, avoid or null" });
+          return send(res, 200, await ratePerson(ctx, q, Number(person[1]), rating));
         }
         if (rest === "generate") {
           const perType = Math.max(1, Math.min(20, Number(body.count) || 5));

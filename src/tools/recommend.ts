@@ -2,8 +2,8 @@ import type { Ctx } from "../context.js";
 import type { MediaType } from "../clients/seerr.js";
 import { buildTasteProfile, newReleases } from "../recommend/engine.js";
 import type { EngineDeps } from "../recommend/engine.js";
-import { decide, engineDeps, refreshAdded, runRecommendations, type Decision, type PipelineStatus } from "../recommend/queue.js";
-import { REC_STATUSES, excludedIds, recId, type Recommendation, type RecStatus } from "../recommend/store.js";
+import { decide, engineDeps, ratePerson, rateTitle, refreshAdded, runRecommendations, tasteSummary, type Decision, type PipelineStatus } from "../recommend/queue.js";
+import { RATINGS, REC_STATUSES, excludedIds, recId, type Rating, type Recommendation, type RecStatus } from "../recommend/store.js";
 import { ADDS_MEDIA, LOCAL_WRITE, READ_ONLY, ToolDef, clampInt, jsonText, stringArg, textError } from "../util.js";
 
 function mediaTypesArg(value: unknown): MediaType[] {
@@ -54,22 +54,13 @@ export function recommendTools(ctx: Ctx): ToolDef[] {
     {
       tool: {
         name: "taste_profile",
-        description: "What the Plex watch history says you like: most-played shows (with how many times through), most-played movies, genre affinity, and the languages your library is in. This is what recommendations are based on.",
-        inputSchema: { type: "object", properties: { limit: { type: "number", description: "Entries per list (default 15)" } } },
+        description: "What the recommendations are based on: your favorites (from Plex plays and your own ratings), what you've been watching lately, the people and specific themes your favorites share, people you marked as favorites or not for me, and every title you rated.",
+        inputSchema: { type: "object", properties: {} },
         annotations: READ_ONLY,
       },
-      async handler(args) {
-        const deps = engineDeps(ctx) as EngineDeps;
-        const limit = clampInt(args.limit, 15, 1, 100);
-        const p = await buildTasteProfile(deps, ctx.store.load().filter((r) => r.status === "rejected"));
-        return jsonText({
-          topShows: p.shows.slice(0, limit).map((s) => ({ title: s.title, episodePlays: s.plays, timesThrough: s.passes, episodesSeen: `${Math.round((s.completion ?? 0) * 100)}%`, lastWatched: s.lastViewed ?? null })),
-          topMovies: p.movies.slice(0, limit).map((m) => ({ title: m.title, plays: m.plays, lastWatched: m.lastViewed ?? null })),
-          moviesInLibraryNeverPlayed: p.libraryMovies.length,
-          genres: p.genres.slice(0, limit),
-          libraryLanguages: p.languages,
-          note: "Plays come from Plex only. Movies watched outside Plex are not counted.",
-        });
+      async handler() {
+        const summary = await tasteSummary(ctx, ctx.queueFor(1));
+        return jsonText({ ...summary, note: "Plays come from Plex; ratings and favorite people come from you. Plex history never counts against a title." });
       },
     },
     {
@@ -104,7 +95,7 @@ export function recommendTools(ctx: Ctx): ToolDef[] {
         inputSchema: {
           type: "object",
           properties: {
-            view: { type: "string", enum: ["feed", ...REC_STATUSES, "all"], description: "Default feed" },
+            view: { type: "string", enum: ["feed", ...REC_STATUSES, "all"], description: "Default feed; seen = titles you rated" },
             limit: { type: "number", description: "Default 30" },
           },
         },
@@ -117,6 +108,43 @@ export function recommendTools(ctx: Ctx): ToolDef[] {
           .filter((r) => view === "all" || (view === "feed" ? r.status === "pending" || r.status === "added" : r.status === (view as RecStatus)))
           .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
         return jsonText({ view, count: items.length, items: items.slice(0, clampInt(args.limit, 30, 1, 500)).map((r) => present(r, pipeline.get(r.id))) });
+      },
+    },
+    {
+      tool: {
+        name: "recommend_rate",
+        description: "Rate a movie or show you've already seen (anywhere, not just in Plex): loved, liked, ok or disliked. Loved and liked titles shape recommendations like favorites; disliked ones push similar titles down. Rating null clears it. Find the TMDB id with seerr_search.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            mediaType: { type: "string", enum: ["movie", "tv"] },
+            tmdbId: { type: "integer" },
+            rating: { type: ["string", "null"], enum: [...RATINGS, null] },
+          },
+          required: ["mediaType", "tmdbId", "rating"],
+        },
+        annotations: LOCAL_WRITE,
+      },
+      async handler(args) {
+        return jsonText(await rateTitle(ctx, ctx.queueFor(1), args.mediaType as MediaType, args.tmdbId as number, (args.rating as Rating | null) ?? null));
+      },
+    },
+    {
+      tool: {
+        name: "taste_rate_person",
+        description: "Mark an actor, director or creator as a favorite (their work gets recommended and boosted) or not for me (titles with them are left out). Rating null clears it. Find the person's TMDB id from a title's cast or with seerr_search.",
+        inputSchema: {
+          type: "object",
+          properties: {
+            personId: { type: "integer", description: "TMDB person id" },
+            rating: { type: ["string", "null"], enum: ["favorite", "avoid", null] },
+          },
+          required: ["personId", "rating"],
+        },
+        annotations: LOCAL_WRITE,
+      },
+      async handler(args) {
+        return jsonText(await ratePerson(ctx, ctx.queueFor(1), args.personId as number, (args.rating as "favorite" | "avoid" | null) ?? null));
       },
     },
     decisionTool("recommend_approve", "approve", "Approve recommendations: each is requested in Seerr (which sends it to Radarr or Sonarr and starts the download) and stays in the feed as added until watched.", ADDS_MEDIA),

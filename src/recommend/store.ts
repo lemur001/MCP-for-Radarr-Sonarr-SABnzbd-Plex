@@ -10,9 +10,13 @@ import type { MediaType } from "../clients/seerr.js";
  * rejected - never suggest again
  * added    - approved and requested; stays in the feed until watched
  * watched  - watched in Plex (or marked by hand); off the feed
+ * seen     - you saw it (anywhere) and rated it; ratings shape future picks
  */
-export type RecStatus = "pending" | "passed" | "rejected" | "added" | "watched";
-export const REC_STATUSES: RecStatus[] = ["pending", "passed", "rejected", "added", "watched"];
+export type RecStatus = "pending" | "passed" | "rejected" | "added" | "watched" | "seen";
+export const REC_STATUSES: RecStatus[] = ["pending", "passed", "rejected", "added", "watched", "seen"];
+
+export type Rating = "loved" | "liked" | "ok" | "disliked";
+export const RATINGS: Rating[] = ["loved", "liked", "ok", "disliked"];
 
 /** What the feed shows about a title, fetched from Seerr (TMDB) when it is recommended. */
 export interface RecDetails {
@@ -55,6 +59,13 @@ export interface Recommendation {
   passCount?: number;
   watchedAt?: string;
   watchedBy?: "plex" | "manual";
+  /** Your own rating after "Seen it" (rating is TMDB's score). */
+  myRating?: Rating;
+  ratedAt?: string;
+  /** Which For You row it belongs to. */
+  row?: "like" | "different";
+  /** The status it had before you rated it, restored if the rating is cleared. */
+  statusBeforeSeen?: RecStatus;
   details?: RecDetails;
 }
 
@@ -122,4 +133,52 @@ export function modernizeReason(reason: string): string {
     .replace(/(^| and )you watched /g, "$1watched ")
     .replace(/(^| and )(.+?) is in your library/g, "$1have $2 in your library");
   return `You ${body}`;
+}
+
+export type PersonRating = "favorite" | "avoid";
+
+export interface RatedPerson {
+  id: number;
+  name: string;
+  rating: PersonRating;
+  profilePath?: string;
+  knownFor?: string;
+  ratedAt: string;
+}
+
+interface ProfileFile {
+  version: 1;
+  people: Record<string, RatedPerson>;
+}
+
+/** People a user marked as favorites or "not for me", kept next to their queue. */
+export class ProfileStore {
+  private readonly file: string;
+
+  constructor(private readonly dir: string) {
+    this.file = join(dir, "profile.json");
+  }
+
+  people(): RatedPerson[] {
+    if (!existsSync(this.file)) return [];
+    const data = JSON.parse(readFileSync(this.file, "utf8")) as ProfileFile;
+    return Object.values(data.people ?? {});
+  }
+
+  setPerson(person: Omit<RatedPerson, "ratedAt">): RatedPerson;
+  setPerson(person: { id: number; rating: null }): undefined;
+  setPerson(person: Omit<RatedPerson, "ratedAt"> | { id: number; rating: null }): RatedPerson | undefined {
+    const data: ProfileFile = existsSync(this.file)
+      ? (JSON.parse(readFileSync(this.file, "utf8")) as ProfileFile)
+      : { version: 1, people: {} };
+    data.people ??= {};
+    let saved: RatedPerson | undefined;
+    if (person.rating === null) delete data.people[String(person.id)];
+    else data.people[String(person.id)] = saved = { ...(person as Omit<RatedPerson, "ratedAt">), ratedAt: new Date().toISOString() };
+    mkdirSync(this.dir, { recursive: true });
+    const tmp = `${this.file}.tmp-${process.pid}`;
+    writeFileSync(tmp, JSON.stringify(data, null, 2), { mode: 0o600 });
+    renameSync(tmp, this.file);
+    return saved;
+  }
 }

@@ -9,14 +9,23 @@ import type { MediaType } from "../clients/seerr.js";
 import { MEDIA_STATUS_NAME, isOwnedOrRequested, resultTitle } from "../clients/seerr.js";
 import { externalId, type PlexItem } from "../clients/plex.js";
 import type { QueueItem } from "../clients/arr.js";
-import { generateRecommendations, type EngineDeps, type ScoredCandidate } from "./engine.js";
+import { generateRecommendations, tasteInsights, type EngineDeps, type ScoredCandidate } from "./engine.js";
 import { fetchDetails } from "./details.js";
-import { excludedIds, recId, type Recommendation } from "./store.js";
+import { excludedIds, recId, type Rating, type Recommendation, type PersonRating, type RatedPerson } from "./store.js";
+import { FeatureCache } from "./features.js";
+import { join } from "node:path";
+
+const featureCaches = new Map<string, FeatureCache>();
+function featureCache(ctx: Ctx): FeatureCache {
+  const dir = join(ctx.config.dataDir, "cache", "features");
+  if (!featureCaches.has(dir)) featureCaches.set(dir, new FeatureCache(dir));
+  return featureCaches.get(dir)!;
+}
 
 export function engineDeps(ctx: Ctx): EngineDeps | string {
   if (!ctx.plex) return "Plex is not configured (PLEX_URL, PLEX_TOKEN); recommendations are built from Plex watch history.";
   if (!ctx.seerr) return "Seerr is not configured (SEERR_URL, SEERR_API_KEY); recommendations come from Seerr.";
-  return { plex: ctx.plex, seerr: ctx.seerr, radarr: ctx.radarr, sonarr: ctx.sonarr };
+  return { plex: ctx.plex, seerr: ctx.seerr, radarr: ctx.radarr, sonarr: ctx.sonarr, features: featureCache(ctx) };
 }
 
 async function mapLimit<T>(items: T[], limit: number, fn: (item: T) => Promise<void>): Promise<void> {
@@ -55,6 +64,8 @@ export async function runRecommendations(ctx: Ctx, opts: { mediaTypes: MediaType
     mediaTypes: opts.mediaTypes,
     perType: opts.perType,
     accountId: q.accountId,
+    rated: existing.filter((r) => r.status === "seen"),
+    people: q.profile.people(),
     exclude: excludedIds(existing, ctx.config.passCooldownDays),
     rejected: existing.filter((r) => r.status === "rejected"),
   });
@@ -85,7 +96,7 @@ function fromCandidate(c: ScoredCandidate, now: string): Recommendation {
   return {
     id: recId(c.mediaType, c.tmdbId), mediaType: c.mediaType, tmdbId: c.tmdbId, title: c.title, year: c.year,
     releaseDate: c.releaseDate, overview: c.overview, genres: c.genres, rating: c.rating, score: c.score,
-    reasons: c.reasons, status: "pending", createdAt: now,
+    reasons: c.reasons, status: "pending", createdAt: now, ...(c.row ? { row: c.row } : {}),
   };
 }
 
@@ -261,4 +272,74 @@ export async function reconcileRequested(ctx: Ctx, q: UserQueue = ctx.queueFor(1
     q.store.update((items) => { for (const r of items) if (moved.includes(r.id)) Object.assign(r, { status: "added", decidedAt: now }); });
   }
   return moved;
+}
+
+/**
+ * Rate a title you've seen, from anywhere (it doesn't need to be a recommendation
+ * or in your library). Loved and liked titles join your favorites; didn't-like
+ * titles push similar ones down. A null rating clears it.
+ */
+export async function rateTitle(ctx: Ctx, q: UserQueue, mediaType: MediaType, tmdbId: number, rating: Rating | null) {
+  const id = recId(mediaType, tmdbId);
+  const now = new Date().toISOString();
+  const existing = q.store.load().find((r) => r.id === id);
+  if (rating === null) {
+    if (!existing || existing.status !== "seen") return { id, ok: false, message: "Not rated" };
+    q.store.update((items) => {
+      const i = items.findIndex((r) => r.id === id);
+      const r = items[i];
+      if (r.statusBeforeSeen) Object.assign(r, { status: r.statusBeforeSeen, myRating: undefined, ratedAt: undefined, statusBeforeSeen: undefined });
+      else items.splice(i, 1);
+    });
+    return { id, ok: true, message: "Rating cleared" };
+  }
+  if (existing) {
+    q.store.update((items) => {
+      const r = items.find((x) => x.id === id)!;
+      if (r.status !== "seen") r.statusBeforeSeen = r.status;
+      Object.assign(r, { status: "seen", myRating: rating, ratedAt: now });
+    });
+    return { id, ok: true, title: existing.title, rating, message: "Rated" };
+  }
+  if (!ctx.seerr) return { id, ok: false, message: "Seerr is not configured" };
+  const d = await ctx.seerr.details(mediaType, tmdbId) as Awaited<ReturnType<NonNullable<Ctx["seerr"]>["details"]>> & { genres?: Array<{ name: string }> };
+  const date = d.releaseDate || d.firstAirDate;
+  const rec: Recommendation = {
+    id, mediaType, tmdbId, title: resultTitle(d), year: date ? Number(date.slice(0, 4)) : undefined, releaseDate: date || undefined,
+    overview: (d.overview ?? "").slice(0, 300), genres: (d.genres ?? []).map((g) => g.name.toLowerCase()),
+    rating: d.voteCount && d.voteCount >= 20 ? d.voteAverage : undefined, score: 0, reasons: [],
+    status: "seen", myRating: rating, ratedAt: now, createdAt: now,
+  };
+  q.store.update((items) => { items.push(rec); });
+  await fillDetails(ctx, [id], q);
+  return { id, ok: true, title: rec.title, rating, message: "Rated" };
+}
+
+/** Mark a person (actor, director, creator) as a favorite or "not for me"; null clears it. */
+export async function ratePerson(ctx: Ctx, q: UserQueue, personId: number, rating: PersonRating | null): Promise<RatedPerson | { id: number; cleared: true }> {
+  if (rating === null) {
+    q.profile.setPerson({ id: personId, rating: null });
+    return { id: personId, cleared: true };
+  }
+  if (!ctx.seerr) throw new Error("Seerr is not configured");
+  const p = await ctx.seerr.person(personId);
+  return q.profile.setPerson({ id: personId, name: p.name, rating, profilePath: p.profilePath, knownFor: p.knownForDepartment });
+}
+
+/** Everything the profile page shows: learned taste plus your own ratings. */
+export async function tasteSummary(ctx: Ctx, q: UserQueue) {
+  const deps = engineDeps(ctx);
+  if (typeof deps === "string") throw new Error(deps);
+  const items = q.store.load();
+  const insights = await tasteInsights(deps, {
+    accountId: q.accountId,
+    rated: items.filter((r) => r.status === "seen"),
+    rejected: items.filter((r) => r.status === "rejected"),
+  });
+  const rated = items.filter((r) => r.status === "seen").sort((a, b) => (b.ratedAt ?? "").localeCompare(a.ratedAt ?? ""));
+  return {
+    ...insights,
+    ratedTitles: rated.map((r) => ({ id: r.id, mediaType: r.mediaType, tmdbId: r.tmdbId, title: r.title, year: r.year, rating: r.myRating, posterPath: r.details?.posterPath })),
+    ratedPeople: q.profile.people().sort((a, b) => b.ratedAt.localeCompare(a.ratedAt)),
+  };
 }
