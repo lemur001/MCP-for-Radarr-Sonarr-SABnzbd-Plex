@@ -1,0 +1,8 @@
+[Unit]
+Description=media-mcp: add new movie and TV recommendations to the queue
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=@REPO@
+ExecStart=@NODE@ @REPO@/dist/index.js recommend 5

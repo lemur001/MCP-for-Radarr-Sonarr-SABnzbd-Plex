@@ -1,0 +1,11 @@
+node_modules/
+dist/
+*.log
+.DS_Store
+*.tgz
+
+# Secrets: keys live in ~/.config/media-mcp/.env, never in the repo
+.env
+.env.*
+!.env.example
+live-check.mjs

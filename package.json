@@ -1,0 +1,28 @@
+{
+  "name": "media-mcp",
+  "version": "0.1.0",
+  "description": "MCP server for a home media stack: Radarr, Sonarr, SABnzbd, Plex and Seerr, with Plex-history-based recommendations",
+  "type": "module",
+  "main": "dist/index.js",
+  "bin": {
+    "media-mcp": "dist/index.js"
+  },
+  "files": ["dist"],
+  "scripts": {
+    "build": "tsc",
+    "test": "npm run build && node --test test/*.test.mjs",
+    "start": "node dist/index.js",
+    "recommend": "node dist/index.js recommend"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "@modelcontextprotocol/sdk": "^1.32.2"
+  },
+  "devDependencies": {
+    "@types/node": "^20.19.29",
+    "typescript": "^5.3.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}
